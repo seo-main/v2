@@ -1,0 +1,171 @@
+<?php
+function touchCustom(array $pathAry, $time = null): array {
+    $root = !empty($_SERVER['DOCUMENT_ROOT']) ? realpath($_SERVER['DOCUMENT_ROOT']) : '';
+    $baseTime = null;
+    $hasCustomTime = ($time !== null && trim((string)$time) !== '');
+
+    if ($hasCustomTime) {
+        $baseTime = is_numeric($time) ? (int)$time : strtotime($time);
+        if ($baseTime === false) {
+            $err = [];
+            foreach ($pathAry as $p) {
+                $err[$p] = ['status' => false, 'message' => 'Invalid time string'];
+            }
+            return $err;
+        }
+    }
+
+    $formatRelative = function (int $ts): string {
+        $diff = $ts - time();
+        $abs = abs($diff);
+        if ($abs < 60) return 'just now';
+        $sign = $diff < 0 ? '-' : '+';
+        $units = [
+            31536000 => 'year',
+            2592000  => 'month',
+            86400    => 'day',
+            3600     => 'hour',
+            60       => 'min',
+        ];
+        foreach ($units as $secs => $label) {
+            if ($abs >= $secs) {
+                $val = (int)floor($abs / $secs);
+                return $sign . $val . ' ' . $label . ($val > 1 ? 's' : '');
+            }
+        }
+        return 'just now';
+    };
+
+    $results = [];
+
+    foreach ($pathAry as $rawPath) {
+        $realPath = realpath($rawPath);
+        if (!$realPath) {
+            $results[$rawPath] = [
+                'status'  => false,
+                'message' => 'Path does not exist'
+            ];
+            continue;
+        }
+
+        $targetTime = $baseTime;
+
+        if (!$hasCustomTime) {
+            $parent = dirname($realPath);
+            $grandParent = dirname($parent);
+
+            if ($grandParent === $parent || !file_exists($grandParent) || ($gpTime = @filemtime($grandParent)) === false) {
+                $results[$rawPath] = [
+                    'status'  => false,
+                    'message' => 'No parent parent exists to get the time'
+                ];
+                continue;
+            }
+            $targetTime = $gpTime;
+        }
+
+        $stopRoot = '';
+        if (preg_match('#^(.*?/public_html)(?:/|$)#', $realPath, $m)) {
+            $stopRoot = $m[1];
+        } elseif ($root && str_starts_with($realPath, $root)) {
+            $stopRoot = $root;
+        }
+
+        $curr = $realPath;
+        $updated = [];
+        while ($curr) {
+            if (@touch($curr, $targetTime)) {
+                $updated[] = $curr;
+            }
+            clearstatcache(true, $curr);
+            if (!$stopRoot || $curr === $stopRoot || dirname($curr) === $curr) break;
+            $curr = dirname($curr);
+        }
+
+        $newMtime = @filemtime($realPath);
+        $ok = count($updated) > 0;
+
+        $results[$rawPath] = [
+            'status'        => $ok,
+            'message'       => $ok ? '' : 'Touch failed (permission denied)',
+            'timestamp'     => $newMtime,
+            'date_modified' => $newMtime ? date('Y-m-d H:i:s', $newMtime) : null,
+            'relative'      => $newMtime ? $formatRelative($newMtime) : null,
+            'touched_count' => count($updated)
+        ];
+    }
+
+    return $results;
+}
+
+$rawPaths = $_POST['paths'] ?? '';
+$timeInput = $_POST['time'] ?? '';
+$results = [];
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $lines = preg_split('/\r\n|\r|\n/', $rawPaths);
+    $pathAry = array_values(array_filter(array_map('trim', $lines), fn($v) => $v !== ''));
+    if (!empty($pathAry)) {
+        $results = touchCustom($pathAry, $timeInput);
+    }
+}
+?>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Touch Utility</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 850px; margin: 30px auto; padding: 0 16px; background: #111; color: #eee; }
+  label { display: block; margin: 14px 0 6px; font-weight: 600; font-size: 14px; }
+  textarea, input[type="text"] { width: 100%; box-sizing: border-box; padding: 10px; background: #1c1c1c; color: #fff; border: 1px solid #333; border-radius: 6px; font-family: monospace; font-size: 13px; }
+  textarea { height: 150px; resize: vertical; }
+  button { margin-top: 14px; padding: 10px 20px; background: #2563eb; color: #fff; border: none; border-radius: 6px; cursor: pointer; font-weight: 600; }
+  button:hover { background: #1d4ed8; }
+  table { width: 100%; border-collapse: collapse; margin-top: 24px; font-size: 13px; }
+  th, td { border: 1px solid #333; padding: 8px 10px; text-align: left; }
+  th { background: #1c1c1c; }
+  .ok { color: #4ade80; }
+  .err { color: #f87171; }
+</style>
+</head>
+<body>
+<form method="post">
+  <label for="paths">Paths (one per line)</label>
+  <textarea id="paths" name="paths" placeholder="/home/user/domains/example.com/public_html/index.html"><?= htmlspecialchars($rawPaths) ?></textarea>
+
+  <label for="time">Time String (leave blank for grandparent mtime)</label>
+  <input type="text" id="time" name="time" value="<?= htmlspecialchars($timeInput) ?>" placeholder="-2 days  |  -5 hours  |  2026-10-15 14:30:00">
+
+  <button type="submit">Update Timestamps</button>
+</form>
+
+<?php if (!empty($results)): ?>
+<table>
+  <thead>
+    <tr>
+      <th>Path</th>
+      <th>Status</th>
+      <th>Date Modified</th>
+      <th>Relative</th>
+      <th>Touched</th>
+    </tr>
+  </thead>
+  <tbody>
+    <?php foreach ($results as $path => $info): ?>
+    <tr>
+      <td><?= htmlspecialchars($path) ?></td>
+      <td class="<?= $info['status'] ? 'ok' : 'err' ?>">
+        <?= $info['status'] ? 'OK' : htmlspecialchars($info['message'] ?? 'Failed') ?>
+      </td>
+      <td><?= htmlspecialchars($info['date_modified'] ?? '-') ?></td>
+      <td><?= htmlspecialchars($info['relative'] ?? '-') ?></td>
+      <td><?= htmlspecialchars((string)($info['touched_count'] ?? 0)) ?></td>
+    </tr>
+    <?php endforeach; ?>
+  </tbody>
+</table>
+<?php endif; ?>
+</body>
+</html>
